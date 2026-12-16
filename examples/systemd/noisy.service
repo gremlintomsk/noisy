@@ -2,9 +2,16 @@
 Description=Simple random DNS, HTTP/S internet traffic noise generator
 
 [Service]
-User=noisy
+DynamicUser=yes
 WorkingDirectory=/opt/noisy
-ExecStart=/usr/bin/python /opt/noisy/noisy.py --config /opt/noisy/config.json
+ExecStart=/opt/noisy/.venv/bin/python -B /opt/noisy/noisy.py --config /opt/noisy/config.json
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+MemoryMax=128M
+Restart=on-failure
+RestartSec=30s
 
 [Install]
 WantedBy=multi-user.target

@@ -1,35 +1,86 @@
 import argparse
-import datetime
 import json
 import logging
 import random
-import re
-import sys
+import socket
 import time
+from collections import deque
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
 
 import requests
-from urllib3.exceptions import LocationParseError
+from requests.adapters import HTTPAdapter
+from urllib3.exceptions import LocationParseError, NameResolutionError, ReadTimeoutError
 
-try:                 # Python 2
-    from urllib.parse import urljoin, urlparse
-except ImportError:  # Python 3
-    from urlparse import urljoin, urlparse
-
-try:                 # Python 2
-    reload(sys)
-    sys.setdefaultencoding('latin-1')
-except NameError:    # Python 3
-    pass
+MAX_BODY = 2 * 1024 * 1024
+MAX_LINKS = 2048
 
 
-class Crawler(object):
+class PageLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if len(self.links) < MAX_LINKS:
+            for name, value in attrs:
+                if name == "href" and value and len(value) <= 8192 and not value.startswith("#"):
+                    self.links.append(value)
+                    break
+
+
+class DisallowedDestination(requests.RequestException):
+    """An outbound request was rejected by the configured host policy."""
+
+
+def log_request_error(url, error):
+    request = getattr(error, "request", None)
+    host = urlsplit(request.url if request is not None else url).hostname
+    reason = type(error).__name__
+    # Requests wraps urllib3 errors. Keep diagnostics free of paths and query strings.
+    cause = error
+    while cause is not None:
+        if isinstance(cause, (NameResolutionError, socket.gaierror)):
+            reason = "DNS resolution failed"
+            break
+        if isinstance(cause, ReadTimeoutError):
+            reason = "ReadTimeout"
+            break
+        cause = cause.__cause__ or cause.__context__
+    logging.warning("%s while visiting %s", reason, host)
+
+
+class CrawlAdapter(HTTPAdapter):
+    def __init__(self, crawler):
+        super().__init__()
+        self.crawler = crawler
+        self.next_request = 0
+
+    def send(self, request, **kwargs):
+        if not self.crawler._allowed_destination(request.url):
+            raise DisallowedDestination(urlsplit(request.url).hostname, request=request)
+        self.crawler._wait_until(self.next_request)
+        try:
+            return super().send(request, **kwargs)
+        finally:
+            config = self.crawler._config
+            self.next_request = time.monotonic() + random.uniform(config["min_sleep"], config["max_sleep"])
+
+
+class Crawler:
     def __init__(self):
         """
         Initializes the Crawl class
         """
+        self._allowed_hosts = None
         self._config = {}
         self._links = []
-        self._start_time = None
+        self._deadline = None
+        self._dead_links = deque(maxlen=1024)
+        self.session = requests.Session()
+        adapter = CrawlAdapter(self)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
 
     class CrawlerTimedOut(Exception):
         """
@@ -38,145 +89,90 @@ class Crawler(object):
         pass
 
     def _request(self, url):
-        """
-        Sends a POST/GET requests using a random user agent
-        :param url: the url to visit
-        :return: the response Requests object
-        """
+        """Open a streaming GET. The caller owns the response."""
         random_user_agent = random.choice(self._config["user_agents"])
         headers = {'user-agent': random_user_agent}
 
-        response = requests.get(url, headers=headers, timeout=5)
-
-        return response
+        return self.session.get(url, headers=headers, timeout=5, stream=True,
+                                hooks={"response": self._handle_redirect})
 
     @staticmethod
-    def _normalize_link(link, root_url):
-        """
-        Normalizes links extracted from the DOM by making them all absolute, so
-        we can request them, for example, turns a "/images" link extracted from https://imgur.com
-        to "https://imgur.com/images"
-        :param link: link found in the DOM
-        :param root_url: the URL the DOM was loaded from
-        :return: absolute link
-        """
+    def _handle_redirect(response, **kwargs):
+        if response.is_redirect:
+            # Requests otherwise buffers the entire intermediate body in resolve_redirects.
+            response.close()
+            response._content = b""
+            try:
+                target = urlsplit(urljoin(response.url, response.headers["Location"])).hostname
+            except ValueError:
+                raise requests.exceptions.InvalidURL("invalid redirect destination")
+            logging.info("HTTP %s redirect from %s to %s", response.status_code,
+                         urlsplit(response.url).hostname, target)
+
+    def _allowed_destination(self, url):
         try:
-            parsed_url = urlparse(link)
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None:
+                return False
+            if self._allowed_hosts is not None:
+                return parts.scheme == "https" and parts.port in (None, 443) and parts.hostname in self._allowed_hosts
+            return True
         except ValueError:
-            # urlparse can get confused about urls with the ']'
-            # character and thinks it must be a malformed IPv6 URL
-            return None
-        parsed_root_url = urlparse(root_url)
-
-        # '//' means keep the current protocol used to access this URL
-        if link.startswith("//"):
-            return "{}://{}{}".format(parsed_root_url.scheme, parsed_url.netloc, parsed_url.path)
-
-        # possibly a relative path
-        if not parsed_url.scheme:
-            return urljoin(root_url, link)
-
-        return link
-
-    @staticmethod
-    def _is_valid_url(url):
-        """
-        Check if a url is a valid url.
-        Used to filter out invalid values that were found in the "href" attribute,
-        for example "javascript:void(0)"
-        taken from https://stackoverflow.com/questions/7160737
-        :param url: url to be checked
-        :return: boolean indicating whether the URL is valid or not
-        """
-        regex = re.compile(
-            r'^(?:http|ftp)s?://'  # http:// or https://
-            r'(?:(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:[A-Z]{2,6}\.?|[A-Z0-9-]{2,}\.?)|'  # domain...
-            r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})'  # ...or ip
-            r'(?::\d+)?'  # optional port
-            r'(?:/?|[/?]\S+)$', re.IGNORECASE)
-        return re.match(regex, url) is not None
-
-    def _is_blacklisted(self, url):
-        """
-        Checks is a URL is blacklisted
-        :param url: full URL
-        :return: boolean indicating whether a URL is blacklisted or not
-        """
-        return any(blacklisted_url in url for blacklisted_url in self._config["blacklisted_urls"])
+            return False
 
     def _should_accept_url(self, url):
-        """
-        filters url if it is blacklisted or not valid, we put filtering logic here
-        :param url: full url to be checked
-        :return: boolean of whether or not the url should be accepted and potentially visited
-        """
-        return url and self._is_valid_url(url) and not self._is_blacklisted(url)
+        return (self._allowed_destination(url) and url not in self._dead_links and
+                not any(entry in url for entry in self._config["blacklisted_urls"]))
 
     def _extract_urls(self, body, root_url):
-        """
-        gathers links to be visited in the future from a web page's body.
-        does it by finding "href" attributes in the DOM
-        :param body: the HTML body to extract links from
-        :param root_url: the root URL of the given body
-        :return: list of extracted links
-        """
-        pattern = r"href=[\"'](?!#)(.*?)[\"'].*?"  # ignore links starting with #, no point in re-visiting the same page
-        urls = re.findall(pattern, str(body))
+        parser = PageLinks()
+        parser.feed(body)
+        parser.close()
+        urls = []
+        for link in parser.links:
+            try:
+                url = urljoin(root_url, link)
+            except ValueError:
+                continue
+            if self._should_accept_url(url):
+                urls.append(url)
+        return urls
 
-        normalize_urls = [self._normalize_link(url, root_url) for url in urls]
-        filtered_urls = list(filter(self._should_accept_url, normalize_urls))
+    def _page_links(self, url):
+        with self._request(url) as response:
+            logging.info("%s HTTP %d", urlsplit(response.url).hostname, response.status_code)
+            content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if content_type not in ("text/html", "application/xhtml+xml"):
+                return []
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=16384):
+                if self._is_timeout_reached():
+                    raise self.CrawlerTimedOut
+                if len(body) + len(chunk) > MAX_BODY:
+                    logging.info("Skipping oversized HTML from %s", urlsplit(response.url).hostname)
+                    return []
+                body.extend(chunk)
+            try:
+                text = body.decode(response.encoding or "utf-8", errors="replace")
+            except (LookupError, UnicodeError):
+                text = body.decode("utf-8", errors="replace")
+            return self._extract_urls(text, response.url)
 
-        return filtered_urls
-
-    def _remove_and_blacklist(self, link):
-        """
-        Removes a link from our current links list
-        and blacklists it so we don't visit it in the future
-        :param link: link to remove and blacklist
-        """
-        self._config['blacklisted_urls'].append(link)
-        del self._links[self._links.index(link)]
-
-    def _browse_from_links(self, depth=0):
-        """
-        Selects a random link out of the available link list and visits it.
-        Blacklists any link that is not responsive or that contains no other links.
-        Please note that this function is recursive and will keep calling itself until
-        a dead end has reached or when we ran out of links
-        :param depth: our current link depth
-        """
-        is_depth_reached = depth >= self._config['max_depth']
-        if not len(self._links) or is_depth_reached:
-            logging.debug("Hit a dead end, moving to the next root URL")
-            # escape from the recursion, we don't have links to continue or we have reached the max depth
-            return
-
-        if self._is_timeout_reached():
-            raise self.CrawlerTimedOut
-
-        random_link = random.choice(self._links)
-        try:
-            logging.info("Visiting {}".format(random_link))
-            sub_page = self._request(random_link).content
-            sub_links = self._extract_urls(sub_page, random_link)
-
-            # sleep for a random amount of time
-            time.sleep(random.randrange(self._config["min_sleep"], self._config["max_sleep"]))
-
-            # make sure we have more than 1 link to pick from
-            if len(sub_links) > 1:
-                # extract links from the new page
-                self._links = self._extract_urls(sub_page, random_link)
+    def _browse_from_links(self):
+        for _ in range(self._config["max_depth"]):
+            if not self._links:
+                return
+            link = random.choice(self._links)
+            try:
+                new_links = self._page_links(link)
+            except (requests.RequestException, LocationParseError, ValueError) as error:
+                log_request_error(link, error)
+                new_links = []
+            if len(new_links) > 1:
+                self._links = new_links
             else:
-                # else retry with current link list
-                # remove the dead-end link from our list
-                self._remove_and_blacklist(random_link)
-
-        except requests.exceptions.RequestException:
-            logging.debug("Exception on URL: %s, removing from list and trying again!" % random_link)
-            self._remove_and_blacklist(random_link)
-
-        self._browse_from_links(depth + 1)
+                self._dead_links.append(link)
+                self._links.remove(link)
 
     def load_config_file(self, file_path):
         """
@@ -201,6 +197,8 @@ class Crawler(object):
         }
         """
         self._config = config
+        hosts = config.get("allowed_hosts")
+        self._allowed_hosts = {host.lower() for host in hosts} if hosts is not None else None
 
     def set_option(self, option, value):
         """
@@ -208,7 +206,7 @@ class Crawler(object):
         :param option: the option key in the config, for example: "max_depth"
         :param value: value for the option
         """
-        self._config[option] = value
+        self.set_config({**self._config, option: value})
 
     def _is_timeout_reached(self):
         """
@@ -216,45 +214,45 @@ class Crawler(object):
         is specified then return false
         :return: boolean indicating whether the timeout has reached
         """
-        is_timeout_set = self._config["timeout"] is not False  # False is set when no timeout is desired
-        end_time = self._start_time + datetime.timedelta(seconds=self._config["timeout"])
-        is_timed_out = datetime.datetime.now() >= end_time
+        return self._deadline is not None and time.monotonic() >= self._deadline
 
-        return is_timeout_set and is_timed_out
+    def _wait_until(self, when):
+        if self._deadline is not None:
+            when = min(when, self._deadline)
+        delay = when - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        if self._is_timeout_reached():
+            raise self.CrawlerTimedOut
 
     def crawl(self):
-        """
-        Collects links from our root urls, stores them and then calls
-        `_browse_from_links` to browse them
-        """
-        self._start_time = datetime.datetime.now()
+        timeout = self._config["timeout"]
+        self._deadline = None if timeout is False else time.monotonic() + timeout
+        roots = [url for url in self._config["root_urls"] if self._allowed_destination(url)]
+        if not roots:
+            raise ValueError("config must contain at least one permitted root URL")
+        try:
+            while not self._is_timeout_reached():
+                self.session.cookies.clear()
+                url = random.choice(roots)
+                try:
+                    self._links = self._page_links(url)
+                    self._browse_from_links()
+                except (requests.RequestException, LocationParseError, ValueError) as error:
+                    log_request_error(url, error)
+                    # Some errors occur before the transport is reached (e.g. invalid URLs).
+                    self._wait_until(time.monotonic() + self._config["min_sleep"])
+        except self.CrawlerTimedOut:
+            logging.info("Timeout reached")
+        finally:
+            self.session.close()
 
-        while True:
-            url = random.choice(self._config["root_urls"])
-            try:
-                body = self._request(url).content
-                self._links = self._extract_urls(body, url)
-                logging.debug("found {} links".format(len(self._links)))
-                self._browse_from_links()
-
-            except requests.exceptions.RequestException:
-                logging.warn("Error connecting to root url: {}".format(url))
-                
-            except MemoryError:
-                logging.warn("Error: content at url: {} is exhausting the memory".format(url))
-
-            except LocationParseError:
-                logging.warn("Error encountered during parsing of: {}".format(url))
-
-            except self.CrawlerTimedOut:
-                logging.info("Timeout has exceeded, exiting")
-                return
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--log', metavar='-l', type=str, help='logging level', default='info')
-    parser.add_argument('--config', metavar='-c', required=True, type=str, help='config file')
-    parser.add_argument('--timeout', metavar='-t', required=False, type=int,
+    parser.add_argument('-l', '--log', metavar='LEVEL', type=str, help='logging level', default='info')
+    parser.add_argument('-c', '--config', metavar='FILE', required=True, type=str, help='config file')
+    parser.add_argument('-t', '--timeout', metavar='SECONDS', required=False, type=int,
                         help='for how long the crawler should be running, in seconds', default=False)
     args = parser.parse_args()
 

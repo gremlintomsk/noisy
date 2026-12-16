@@ -1,80 +1,31 @@
 
 # Noisy
-[![CircleCI](https://circleci.com/gh/1tayH/noisy/tree/master.svg?style=shield)](https://circleci.com/gh/1tayH/noisy/tree/master)
+[![CircleCI](https://circleci.com/gh/gremlintomsk/noisy/tree/master.svg?style=shield)](https://circleci.com/gh/gremlintomsk/noisy/tree/master)
 
 A simple python script that generates random HTTP/DNS traffic noise in the background while you go about your regular web browsing, to make your web traffic data less valuable for selling and for extra obscurity.
 
-Tested on MacOS High Sierra, Ubuntu 16.04 and Raspbian Stretch and is compatable with both Python 2.7 and 3.6
+Use a supported Python 3 interpreter (tested with Python 3.14).
 
 ## Getting Started
 
-These instructions will get you a copy of the project up and running on your local machine
+Clone the fork and install the pinned dependencies into a virtual environment.
 
-### Dependencies
-
-Install `requests` if you do not have it already installed, using `pip`:
-
-```
-pip install requests
-```
-
-### Usage
-
-Clone the repository
-```
-git clone https://github.com/1tayH/noisy.git
-```
-
-Navigate into the `noisy` directory
-```
+```sh
+git clone https://github.com/gremlintomsk/noisy.git
 cd noisy
-```
-
-Run the script
-
-```
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
 python noisy.py --config config.json
 ```
 
-The program can accept a number of command line arguments:
-```
-$ python noisy.py --help
-usage: noisy.py [-h] [--log -l] --config -c [--timeout -t]
+Run `python noisy.py --help` for all options. Use `-c FILE` to select the config, `-t SECONDS` to limit the run, and `-l LEVEL` to set the log level.
 
-optional arguments:
-  -h, --help    show this help message and exit
-  --log -l      logging level
-  --config -c   config file
-  --timeout -t  for how long the crawler should be running, in seconds
-```
-only the config file argument is required.
+Only the config file is required. Requests are paced using `min_sleep` and `max_sleep`, including redirects and failed connections. Only HTML responses up to 2 MiB after decompression are parsed.
 
-###  Output
-```
-$ docker run -it noisy --config config.json --log debug
-DEBUG:urllib3.connectionpool:Starting new HTTP connection (1): 4chan.org:80
-DEBUG:urllib3.connectionpool:http://4chan.org:80 "GET / HTTP/1.1" 301 None
-DEBUG:urllib3.connectionpool:Starting new HTTP connection (1): www.4chan.org:80
-DEBUG:urllib3.connectionpool:http://www.4chan.org:80 "GET / HTTP/1.1" 200 None
-DEBUG:root:found 92 links
-INFO:root:Visiting http://boards.4chan.org/s4s/
-DEBUG:urllib3.connectionpool:Starting new HTTP connection (1): boards.4chan.org:80
-DEBUG:urllib3.connectionpool:http://boards.4chan.org:80 "GET /s4s/ HTTP/1.1" 200 None
-INFO:root:Visiting http://boards.4chan.org/s4s/thread/6850193#p6850345
-DEBUG:urllib3.connectionpool:Starting new HTTP connection (1): boards.4chan.org:80
-DEBUG:urllib3.connectionpool:http://boards.4chan.org:80 "GET /s4s/thread/6850193 HTTP/1.1" 200 None
-INFO:root:Visiting http://boards.4chan.org/o/
-DEBUG:urllib3.connectionpool:Starting new HTTP connection (1): boards.4chan.org:80
-DEBUG:urllib3.connectionpool:http://boards.4chan.org:80 "GET /o/ HTTP/1.1" 200 None
-DEBUG:root:Hit a dead end, moving to the next root URL
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): www.reddit.com:443
-DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET / HTTP/1.1" 200 None
-DEBUG:root:found 237 links
-INFO:root:Visiting https://www.reddit.com/user/Saditon
-DEBUG:urllib3.connectionpool:Starting new HTTPS connection (1): www.reddit.com:443
-DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET /user/Saditon HTTP/1.1" 200 None
-...
-```
+To restrict crawling to specific sites, add an `allowed_hosts` array to the config. For example, `["example.org", "www.example.org"]` permits HTTPS on the default port for those exact names. The check applies to starting URLs, links and redirects. Without this option, links can leave the starting sites.
+
+The default log records the hostname and HTTP status for each response, as well as redirect destinations and request failures.
 
 ## Build Using Docker
 
@@ -82,7 +33,7 @@ DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET /user/Saditon HTTP/
 
 `docker build -t noisy .`
 
-**Or** if you'd like to build it for a **Raspberry Pi** (running Raspbian stretch):
+**Or** if you'd like to build it for a **Raspberry Pi** with a supported ARM architecture:
 
 `docker build -f Dockerfile.pi -t noisy .`
 
@@ -92,7 +43,7 @@ DEBUG:urllib3.connectionpool:https://www.reddit.com:443 "GET /user/Saditon HTTP/
 
 ## Some examples
 
-Some edge-cases examples are available on the `examples` folder. You can read more there [examples/README.md](examples/README.md).
+Run the [50-site .ru example](examples/ru-top50.json) with `python noisy.py -c examples/ru-top50.json`. See the [examples guide](examples/README.md) for the site list source and Docker instructions.
 
 ## Authors
 
