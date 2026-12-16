@@ -1,5 +1,6 @@
 {
   "max_depth": 1,
+  "load_static_assets": true,
   "min_sleep": 60,
   "max_sleep": 180,
   "timeout": false,

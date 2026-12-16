@@ -29,6 +29,8 @@ For repeated anonymous HTML requests, Noisy remembers validators for up to 128 U
 
 After HTTP 429 with a valid `Retry-After`, Noisy pauses visits to that hostname, including redirect targets. Other sites continue at the configured pace. If all starting sites are paused, Noisy waits until one becomes available or the run times out. This state lasts for the current process.
 
+Set `"load_static_assets": true` to fetch up to one linked stylesheet and one image per successful HTML document. This option is off by default. Asset requests share a 64 KiB response-body budget per document, in addition to the 2 MiB HTML limit. They use the document’s origin, skip asset redirects and follow the same host restrictions, request spacing and cooldowns as page requests. The byte limit counts encoded response-body bytes read by the application. JavaScript and nested CSS resources are not loaded.
+
 The default log records the hostname and HTTP status for each response, as well as redirect destinations and request failures.
 
 ## Build Using Docker

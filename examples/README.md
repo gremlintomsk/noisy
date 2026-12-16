@@ -2,7 +2,7 @@
 
 ## Visit 50 popular .ru sites
 
-The [example config](ru-top50.json) uses the first 50 .ru domains in the December 10, 2026 snapshot of the [NetAPI ranking for Russia](https://netapi.com/top-websites/ru/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). It sends the desktop Yandex Browser 25.12 User-Agent for Linux and waits 60–180 seconds between requests. Each visit can follow one link. HTTPS links and redirects are limited to the listed domains and their exact `www` hosts.
+The [example config](ru-top50.json) uses the first 50 .ru domains in the December 10, 2026 snapshot of the [NetAPI ranking for Russia](https://netapi.com/top-websites/ru/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). It sends the desktop Yandex Browser 25.12 User-Agent for Linux and waits 60–180 seconds between requests. Each visit can follow one navigation link. The profile also enables same-origin CSS and images, with up to two asset requests and 64 KiB of asset data per HTML document. HTTPS links and redirects are limited to the listed domains and their exact `www` hosts.
 
 From the repository root, run either command:
 
