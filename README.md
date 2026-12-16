@@ -25,6 +25,10 @@ Only the config file is required. Requests are paced using `min_sleep` and `max_
 
 To restrict crawling to specific sites, add an `allowed_hosts` array to the config. For example, `["example.org", "www.example.org"]` permits HTTPS on the default port for those exact names. The check applies to starting URLs, links and redirects. Without this option, links can leave the starting sites.
 
+For repeated anonymous HTML requests, Noisy remembers validators for up to 128 URL and request-header combinations. A server can reply with HTTP 304 when a page is unchanged. Noisy keeps up to eight links from each cached page for navigation and discards the HTML body. It skips caching for private responses, cookie-bearing requests and unsupported `Vary` headers.
+
+After HTTP 429 with a valid `Retry-After`, Noisy pauses visits to that hostname, including redirect targets. Other sites continue at the configured pace. If all starting sites are paused, Noisy waits until one becomes available or the run times out. This state lasts for the current process.
+
 The default log records the hostname and HTTP status for each response, as well as redirect destinations and request failures.
 
 ## Build Using Docker
