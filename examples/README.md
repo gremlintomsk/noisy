@@ -13,7 +13,7 @@ $ docker-compose up --scale noisy=<number-of-containers>
 
 You can use systemd to start noisy.py automatically on every boot. The provided
 example service assumes that you have the script copied to /opt/noisy and that
-noisy.py and config.json are readable by the 'noisy' user. You can change these
+the files are readable by the service’s dynamic user. Create the virtual environment in /opt/noisy/.venv and install requirements.txt there as described in the main README. You can change these
 values to suit your needs.
 
 To configure the service:
@@ -25,5 +25,5 @@ $ sudo systemctl enable noisy && sudo systemctl start noisy
 
 You can view the script's output by running:
 ```
-$ journalctl -f -n noisy
+$ journalctl -f -u noisy
 ```
