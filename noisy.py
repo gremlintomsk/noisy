@@ -10,21 +10,41 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from urllib3.exceptions import HTTPError as Urllib3Error
 from urllib3.exceptions import InvalidHeader, LocationParseError, NameResolutionError, ReadTimeoutError
+from urllib3.util.retry import Retry
 
 MAX_BODY = 2 * 1024 * 1024
+MAX_ASSET_BYTES = 64 * 1024
 MAX_LINKS = 2048
 MAX_VALIDATORS = 128
 MAX_PAUSED_HOSTS = 256
 
 
 class PageLinks(HTMLParser):
-    def __init__(self):
+    def __init__(self, load_assets=False):
         super().__init__()
         self.links = []
+        self.assets = []
+        self.base_href = None
+        self.load_assets = load_assets
 
     def handle_starttag(self, tag, attrs):
+        if self.load_assets:
+            fields = dict(attrs)
+            if tag == "base" and "href" in fields and self.base_href is None:
+                self.base_href = fields["href"] or ""
+            kind, value = None, None
+            if tag == "img":
+                kind, value = "image", fields.get("src")
+            elif tag == "link" and "stylesheet" in (fields.get("rel") or "").lower().split():
+                kind, value = "css", fields.get("href")
+            if kind:
+                if value and len(value) <= 8192 and len(self.assets) < MAX_LINKS:
+                    self.assets.append((kind, value))
+                return
+            if tag not in ("a", "area"):
+                return
         if len(self.links) < MAX_LINKS:
             for name, value in attrs:
                 if name == "href" and value and len(value) <= 8192 and not value.startswith("#"):
@@ -156,12 +176,12 @@ class Crawler:
         """
         pass
 
-    def _request(self, url):
+    def _request(self, url, *, follow_redirects=True):
         """Open a streaming GET. The caller owns the response."""
         random_user_agent = random.choice(self._config["user_agents"])
         headers = {'user-agent': random_user_agent}
 
-        return self.session.get(url, headers=headers, timeout=5, stream=True,
+        return self.session.get(url, headers=headers, timeout=5, stream=True, allow_redirects=follow_redirects,
                                 hooks={"response": self._handle_redirect})
 
     @staticmethod
@@ -214,12 +234,9 @@ class Crawler:
         return (self._allowed_destination(url) and url not in self._dead_links and
                 not any(entry in url for entry in self._config["blacklisted_urls"]))
 
-    def _extract_urls(self, body, root_url):
-        parser = PageLinks()
-        parser.feed(body)
-        parser.close()
+    def _extract_urls(self, links, root_url):
         urls = []
-        for link in parser.links:
+        for link in links:
             try:
                 url = urljoin(root_url, link)
             except ValueError:
@@ -227,6 +244,56 @@ class Crawler:
             if self._should_accept_url(url):
                 urls.append(url)
         return urls
+
+    @staticmethod
+    def _origin(url):
+        parts = urlsplit(url)
+        port = parts.port if parts.port is not None else {"https": 443, "http": 80}.get(parts.scheme)
+        return parts.scheme, parts.hostname, port
+
+    def _load_assets(self, page, page_url):
+        if len(page.base_href or "") > 8192:
+            return
+        origin = self._origin(page_url)
+        try:
+            base = urljoin(page_url, page.base_href or "")
+        except ValueError:
+            return
+        remaining = MAX_ASSET_BYTES
+        tried = set()
+        for kind, ref in page.assets:
+            if remaining == 0 or len(tried) == 2:
+                break
+            if kind in tried:
+                continue
+            try:
+                url = urljoin(base, ref).partition("#")[0]
+                if (url == page_url.partition("#")[0] or self._origin(url) != origin
+                        or not self._should_accept_url(url)):
+                    continue
+            except ValueError:
+                continue
+            tried.add(kind)
+            try:
+                with self._request(url, follow_redirects=False) as response:
+                    mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+                    matches_kind = mime == "text/css" if kind == "css" else mime.startswith("image/")
+                    read = 0
+                    if response.status_code == 200 and matches_kind:
+                        while remaining:
+                            if self._is_timeout_reached():
+                                raise self.CrawlerTimedOut
+                            chunk = response.raw.read(min(8192, remaining), decode_content=False)
+                            if not chunk:
+                                break
+                            read += len(chunk)
+                            remaining -= len(chunk)
+                    logging.info("%s asset=%s HTTP %d bytes=%d", origin[1], kind, response.status_code, read)
+                    if response.status_code == 429:
+                        break
+            except (requests.RequestException, Urllib3Error, ValueError) as error:
+                log_request_error(url, error)
+                break
 
     def _page_links(self, url):
         with self._request(url) as response:
@@ -251,10 +318,15 @@ class Crawler:
                 text = body.decode(response.encoding or "utf-8", errors="replace")
             except (LookupError, UnicodeError):
                 text = body.decode("utf-8", errors="replace")
-            links = self._extract_urls(text, response.url)
+            page = PageLinks(self._config.get("load_static_assets", False) and response.status_code == 200)
+            page.feed(text)
+            page.close()
+            links = self._extract_urls(page.links, response.url)
             if response.status_code == 200:
                 self._validators.update(response, links)
-            return links
+        if page.assets:
+            self._load_assets(page, response.url)
+        return links
 
     def _browse_from_links(self):
         for _ in range(self._config["max_depth"]):
