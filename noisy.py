@@ -4,16 +4,19 @@ import logging
 import random
 import socket
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.exceptions import LocationParseError, NameResolutionError, ReadTimeoutError
+from urllib3.util.retry import Retry
+from urllib3.exceptions import InvalidHeader, LocationParseError, NameResolutionError, ReadTimeoutError
 
 MAX_BODY = 2 * 1024 * 1024
 MAX_LINKS = 2048
+MAX_VALIDATORS = 128
+MAX_PAUSED_HOSTS = 256
 
 
 class PageLinks(HTMLParser):
@@ -50,6 +53,58 @@ def log_request_error(url, error):
     logging.warning("%s while visiting %s", reason, host)
 
 
+class HostPaused(requests.RequestException):
+    """No network request was made because the host sent Retry-After."""
+
+
+class PageValidators:
+    """Small in-memory index of validators for anonymous GETs. No page bodies."""
+
+    def __init__(self):
+        self.entries = OrderedDict()
+
+    @staticmethod
+    def key(request):
+        url = request.url.partition("#")[0]
+        if len(url) > 8192 or "Cookie" in request.headers or "Authorization" in request.headers:
+            return None
+        return (url, request.headers.get("User-Agent"), request.headers.get("Accept-Encoding"))
+
+    def prepare(self, request):
+        # Requests copies headers when following redirects, even across domains.
+        request.headers.pop("If-None-Match", None)
+        request.headers.pop("If-Modified-Since", None)
+        entry = self.entries.get(self.key(request))
+        if entry:
+            request.headers.update(entry[0])
+
+    def update(self, response, links):
+        key = self.key(response.request)
+        if key is None:
+            return []
+        headers, saved_links = self.entries.pop(key, ({}, ()))
+        if response.status_code == 304 and not headers:
+            return []
+        vary = {field.strip().lower() for field in response.headers.get("Vary", "").split(",") if field.strip()}
+        directives = {item.partition("=")[0].strip().lower()
+                      for item in response.headers.get("Cache-Control", "").split(",")}
+        if ("Set-Cookie" in response.headers or directives & {"no-store", "private"}
+                or vary - {"user-agent", "accept-encoding"}):
+            return []
+        if response.status_code == 200:
+            # Keep enough links to navigate a validated page without storing its HTML.
+            saved_links = tuple(link for link in links[:8] if len(link) <= 1024)
+        for header, condition in (("ETag", "If-None-Match"), ("Last-Modified", "If-Modified-Since")):
+            value = response.headers.get(header)
+            if value and len(value) <= 1024 and value.isprintable():
+                headers[condition] = value
+        if headers:
+            self.entries[key] = headers, saved_links
+            if len(self.entries) > MAX_VALIDATORS:
+                self.entries.popitem(last=False)
+        return saved_links
+
+
 class CrawlAdapter(HTTPAdapter):
     def __init__(self, crawler):
         super().__init__()
@@ -59,9 +114,19 @@ class CrawlAdapter(HTTPAdapter):
     def send(self, request, **kwargs):
         if not self.crawler._allowed_destination(request.url):
             raise DisallowedDestination(urlsplit(request.url).hostname, request=request)
+        host = urlsplit(request.url).hostname
+        if self.crawler._resume_at(host) > time.monotonic():
+            raise HostPaused(host, request=request)
         self.crawler._wait_until(self.next_request)
+        cache = self.crawler._validators
+        cache.prepare(request)
         try:
-            return super().send(request, **kwargs)
+            response = super().send(request, **kwargs)
+            if response.status_code != 304:
+                cache.entries.pop(cache.key(request), None)
+            if response.status_code == 429:
+                self.crawler._record_retry_after(host, response.headers.get("Retry-After"))
+            return response
         finally:
             config = self.crawler._config
             self.next_request = time.monotonic() + random.uniform(config["min_sleep"], config["max_sleep"])
@@ -76,6 +141,9 @@ class Crawler:
         self._config = {}
         self._links = []
         self._deadline = None
+        self._validators = PageValidators()
+        self._paused_hosts = {}
+        self._overflow_until = 0
         self._dead_links = deque(maxlen=1024)
         self.session = requests.Session()
         adapter = CrawlAdapter(self)
@@ -120,6 +188,28 @@ class Crawler:
         except ValueError:
             return False
 
+    def _resume_at(self, host):
+        return max(self._overflow_until, self._paused_hosts.get(host, 0))
+
+    def _record_retry_after(self, host, value):
+        if not value:
+            return
+        try:
+            # Capping the parser at centuries also keeps pathological integers finite.
+            delay = Retry(retry_after_max=2**53).parse_retry_after(value)
+        except (InvalidHeader, ValueError, OverflowError):
+            return
+        if delay <= 0:
+            return
+        now = time.monotonic()
+        self._paused_hosts = {name: end for name, end in self._paused_hosts.items() if end > now}
+        if len(self._paused_hosts) >= MAX_PAUSED_HOSTS and host not in self._paused_hosts:
+            # Honor every deadline with bounded memory even on unrestricted crawls.
+            first = min(self._paused_hosts, key=self._paused_hosts.get)
+            self._overflow_until = max(self._overflow_until, self._paused_hosts.pop(first))
+        self._paused_hosts[host] = now + delay
+        logging.info("Pausing %s after HTTP 429 for %.0f seconds", host, delay)
+
     def _should_accept_url(self, url):
         return (self._allowed_destination(url) and url not in self._dead_links and
                 not any(entry in url for entry in self._config["blacklisted_urls"]))
@@ -141,6 +231,11 @@ class Crawler:
     def _page_links(self, url):
         with self._request(url) as response:
             logging.info("%s HTTP %d", urlsplit(response.url).hostname, response.status_code)
+            if response.status_code == 304:
+                saved_links = self._validators.update(response, ())
+                return [link for link in saved_links if self._should_accept_url(link)]
+            if response.status_code == 429:
+                return None  # Skip this visit without marking the link dead.
             content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
             if content_type not in ("text/html", "application/xhtml+xml"):
                 return []
@@ -156,7 +251,10 @@ class Crawler:
                 text = body.decode(response.encoding or "utf-8", errors="replace")
             except (LookupError, UnicodeError):
                 text = body.decode("utf-8", errors="replace")
-            return self._extract_urls(text, response.url)
+            links = self._extract_urls(text, response.url)
+            if response.status_code == 200:
+                self._validators.update(response, links)
+            return links
 
     def _browse_from_links(self):
         for _ in range(self._config["max_depth"]):
@@ -165,10 +263,14 @@ class Crawler:
             link = random.choice(self._links)
             try:
                 new_links = self._page_links(link)
+            except HostPaused:
+                new_links = None
             except (requests.RequestException, LocationParseError, ValueError) as error:
                 log_request_error(link, error)
                 new_links = []
-            if len(new_links) > 1:
+            if new_links is None:
+                self._links.remove(link)
+            elif len(new_links) > 1:
                 self._links = new_links
             else:
                 self._dead_links.append(link)
@@ -234,10 +336,20 @@ class Crawler:
         try:
             while not self._is_timeout_reached():
                 self.session.cookies.clear()
-                url = random.choice(roots)
+                candidates = roots
+                if self._paused_hosts:
+                    now = time.monotonic()
+                    candidates = [url for url in roots if self._resume_at(urlsplit(url).hostname) <= now]
+                    if not candidates:
+                        earliest = min(self._resume_at(urlsplit(url).hostname) for url in roots)
+                        self._wait_until(min(earliest, now + 86400))
+                        continue
+                url = random.choice(candidates)
                 try:
                     self._links = self._page_links(url)
                     self._browse_from_links()
+                except HostPaused:
+                    continue  # An intermediate redirect led to a paused host.
                 except (requests.RequestException, LocationParseError, ValueError) as error:
                     log_request_error(url, error)
                     # Some errors occur before the transport is reached (e.g. invalid URLs).
