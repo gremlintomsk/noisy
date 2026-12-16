@@ -1,5 +1,16 @@
 # Examples
 
+## Visit 50 popular .ru sites
+
+The [example config](ru-top50.json) uses the first 50 .ru domains in the December 10, 2026 snapshot of the [NetAPI ranking for Russia](https://netapi.com/top-websites/ru/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). It sends the desktop Yandex Browser 25.12 User-Agent for Linux and waits 60–180 seconds between requests. Each visit can follow one link. HTTPS links and redirects are limited to the listed domains and their exact `www` hosts.
+
+From the repository root, run either command:
+
+```sh
+python noisy.py -c examples/ru-top50.json
+docker run --rm -v "$PWD/examples/ru-top50.json:/config.json:ro" noisy
+```
+
 ## Run multiple containers using `docker-compose`
 
 `docker-compose` is useful if you want to run more than one container at the same time, to generate more noise. To do so, simply run the following commands:

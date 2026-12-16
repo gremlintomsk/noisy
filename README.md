@@ -19,17 +19,8 @@ python -m pip install -r requirements.txt
 python noisy.py --config config.json
 ```
 
-The program can accept a number of command line arguments:
-```
-$ python noisy.py --help
-usage: noisy.py [-h] [--log -l] --config -c [--timeout -t]
+Run `python noisy.py --help` for all options. Use `-c FILE` to select the config, `-t SECONDS` to limit the run, and `-l LEVEL` to set the log level.
 
-optional arguments:
-  -h, --help    show this help message and exit
-  --log -l      logging level
-  --config -c   config file
-  --timeout -t  for how long the crawler should be running, in seconds
-```
 Only the config file is required. Requests are paced using `min_sleep` and `max_sleep`, including redirects and failed connections. Only HTML responses up to 2 MiB after decompression are parsed.
 
 To restrict crawling to specific sites, add an `allowed_hosts` array to the config. For example, `["example.org", "www.example.org"]` permits HTTPS on the default port for those exact names. The check applies to starting URLs, links and redirects. Without this option, links can leave the starting sites.
@@ -52,7 +43,7 @@ The default log records the hostname and HTTP status for each response, as well 
 
 ## Some examples
 
-Some edge-cases examples are available on the `examples` folder. You can read more there [examples/README.md](examples/README.md).
+Run the [50-site .ru example](examples/ru-top50.json) with `python noisy.py -c examples/ru-top50.json`. See the [examples guide](examples/README.md) for the site list source and Docker instructions.
 
 ## Authors
 
